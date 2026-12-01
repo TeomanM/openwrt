@@ -1,0 +1,73 @@
+From: Teoman Madran <teoman@madran.me>
+Subject: [PATCH] net: dsa: realtek: rtl8365mb: key VLAN-unaware FDB entries on the PVID
+
+On a VLAN-unaware bridge, DSA passes FDB entries with VID 0. The
+RTL8365MB still classifies untagged ingress frames to the port PVID and
+learns and looks up addresses with that VID (IVL), so a static entry
+keyed on VID 0 never matches a lookup.
+
+This breaks assisted learning on the CPU port: when a Wi-Fi station on
+the bridge was last seen behind a user port (e.g. it roamed from another
+AP upstream of the WAN port), the hardware keeps that dynamic entry with
+the PVID, and the static CPU-port entry installed for the station with
+VID 0 cannot replace it. Unicast frames for the station that enter on
+that same user port are then dropped by the switch (the destination is
+the source port), e.g. the DHCP OFFER/ACK from an upstream server, until
+the stale entry ages out.
+
+Key VID 0 entries of a VLAN-unaware bridge on the bridge PVID, so they
+share the hardware key and override the learned entry.
+
+Signed-off-by: Teoman Madran <teoman@madran.me>
+---
+--- a/drivers/net/dsa/realtek/rtl83xx.c
++++ b/drivers/net/dsa/realtek/rtl83xx.c
+@@ -538,6 +538,32 @@
+ }
+ EXPORT_SYMBOL_NS_GPL(rtl83xx_port_fast_age, "REALTEK_DSA");
+ 
++/*
++ * A VLAN-unaware bridge hands us FDB entries with VID 0, but the switch
++ * still classifies untagged ingress frames to the port PVID and learns and
++ * looks up addresses with that VID (IVL). An entry keyed on VID 0 never
++ * matches, so it cannot override a stale address the hardware learned on
++ * another port. Key such entries on the bridge PVID instead.
++ */
++static u16 rtl83xx_fdb_vid(const struct dsa_db *db, u16 vid)
++{
++	u16 pvid;
++	int err;
++
++	if (vid || db->type != DSA_DB_BRIDGE || !db->bridge.dev ||
++	    br_vlan_enabled(db->bridge.dev))
++		return vid;
++
++	/* FDB events run from the DSA workqueue without RTNL held. */
++	rcu_read_lock();
++	err = br_vlan_get_pvid_rcu(db->bridge.dev, &pvid);
++	rcu_read_unlock();
++	if (err || !pvid)
++		return vid;
++
++	return pvid;
++}
++
+ /**
+  * rtl83xx_port_fdb_add() - add a static FDB entry to a port database
+  * @ds: DSA switch instance
+@@ -574,6 +600,7 @@
+ 	 * to assisted learning.
+ 	 */
+ 	efid = db.type == DSA_DB_BRIDGE ? db.bridge.num : 0;
++	vid = rtl83xx_fdb_vid(&db, vid);
+ 
+ 	dev_dbg(priv->dev, "%s: port:%d addr:%pM efid:%d vid:%d dbtype:%d\n",
+ 		__func__, port, addr, efid, vid, db.type);
+@@ -625,6 +652,7 @@
+ 	 * DSA_DB_PORT use the default EFID (0), not used by any bridge.
+ 	 */
+ 	efid = db.type == DSA_DB_BRIDGE ? db.bridge.num : 0;
++	vid = rtl83xx_fdb_vid(&db, vid);
+ 
+ 	dev_dbg(priv->dev, "%s: port:%d addr:%pM efid:%d vid:%d dbtype:%d\n",
+ 		__func__, port, addr, efid, vid, db.type);
